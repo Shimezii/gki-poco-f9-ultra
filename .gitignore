@@ -1,0 +1,34 @@
+# Kernel / Android binary artifacts (never commit)
+*.img
+*.img.gz
+*.img.lz4
+*.bin
+*.ko
+*.tar
+*.tar.gz
+*.tar.xz
+*.zip
+Image
+Image.gz
+Image.lz4
+vmlinux
+System.map
+
+# Build & local work directories
+out/
+out_abi/
+work/
+.repo/
+bazel-*
+
+# Logs & local dumps
+*.log
+live_dump/
+stock_OS4.0.1.0_backup/
+gki_ak3/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

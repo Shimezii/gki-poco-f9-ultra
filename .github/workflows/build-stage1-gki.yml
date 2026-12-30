@@ -1,0 +1,384 @@
+name: Stage 1 - Build Stock Baseline GKI 6.12.69
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-stage1-gki:
+    name: Build GKI 6.12.69 (android16-6.12-2026-03_r68)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Free runner disk space and select largest volume
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Disk & Memory BEFORE cleanup ==="
+          df -h
+          free -h
+
+          # Remove large preinstalled toolchains/SDKs unused by AOSP Kleaf builds
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /usr/local/.ghcup \
+            /usr/local/julia* || true
+          sudo docker system prune -af --volumes || true
+
+          echo "=== Disk & Memory AFTER cleanup ==="
+          df -h
+          free -h
+
+          # Pick mount point with largest available space among /mnt and /
+          ROOT_AVAIL=$(df -PB1 --output=avail / | tail -n 1 | tr -d ' ')
+          MNT_AVAIL=0
+          if mountpoint -q /mnt 2>/dev/null; then
+            MNT_AVAIL=$(df -PB1 --output=avail /mnt | tail -n 1 | tr -d ' ')
+          fi
+
+          if [ "${MNT_AVAIL}" -gt "${ROOT_AVAIL}" ]; then
+            BASE_VOL="/mnt"
+            MAX_AVAIL="${MNT_AVAIL}"
+          else
+            BASE_VOL="/tmp"
+            MAX_AVAIL="${ROOT_AVAIL}"
+          fi
+
+          BUILD_ROOT="${BASE_VOL}/gki-stage1-work"
+          SRC_DIR="${BUILD_ROOT}/src"
+          BAZEL_OUTPUT_USER_ROOT="${BUILD_ROOT}/bazel_out"
+          DIST_DIR="${BUILD_ROOT}/dist"
+          DIAG_DIR="${BUILD_ROOT}/diag"
+          ARTIFACT_DIR="${BUILD_ROOT}/artifacts"
+
+          sudo mkdir -p "${SRC_DIR}" "${BAZEL_OUTPUT_USER_ROOT}" "${DIST_DIR}" "${DIAG_DIR}" "${ARTIFACT_DIR}"
+          sudo chown -R "$(id -u):$(id -g)" "${BUILD_ROOT}"
+
+          # Allocate 4-8 GB swapfile if sufficient free disk space is available
+          AVAIL_GB=$((MAX_AVAIL / 1024 / 1024 / 1024))
+          echo "Selected volume: ${BASE_VOL} (${AVAIL_GB} GB available)"
+          SWAP_GB=0
+          if [ "${AVAIL_GB}" -ge 45 ]; then
+            SWAP_GB=8
+          elif [ "${AVAIL_GB}" -ge 30 ]; then
+            SWAP_GB=4
+          fi
+
+          if [ "${SWAP_GB}" -gt 0 ]; then
+            echo "Creating ${SWAP_GB}G swapfile at ${BUILD_ROOT}/swapfile..."
+            if sudo fallocate -l "${SWAP_GB}G" "${BUILD_ROOT}/swapfile" && \
+               sudo chmod 600 "${BUILD_ROOT}/swapfile" && \
+               sudo mkswap "${BUILD_ROOT}/swapfile" && \
+               sudo swapon "${BUILD_ROOT}/swapfile"; then
+              echo "Swap enabled successfully."
+            else
+              echo "Warning: failed to enable swapfile; continuing without extra swap."
+              sudo rm -f "${BUILD_ROOT}/swapfile" || true
+            fi
+          fi
+
+          NPROC=$(nproc)
+          TOTAL_MEM_MB=$(free -m | awk '/^Mem:/{print $2}')
+          LOCAL_RAM_MB=$((TOTAL_MEM_MB * 75 / 100))
+          if [ "${LOCAL_RAM_MB}" -lt 4096 ]; then
+            LOCAL_RAM_MB=4096
+          fi
+          BAZEL_JOBS="${NPROC}"
+          if [ "${BAZEL_JOBS}" -gt 4 ]; then
+            BAZEL_JOBS=4
+          fi
+
+          echo "NPROC=${NPROC}, TOTAL_MEM_MB=${TOTAL_MEM_MB}, LOCAL_RAM_MB=${LOCAL_RAM_MB}, BAZEL_JOBS=${BAZEL_JOBS}"
+          {
+            echo "BUILD_ROOT=${BUILD_ROOT}"
+            echo "SRC_DIR=${SRC_DIR}"
+            echo "BAZEL_OUTPUT_USER_ROOT=${BAZEL_OUTPUT_USER_ROOT}"
+            echo "DIST_DIR=${DIST_DIR}"
+            echo "DIAG_DIR=${DIAG_DIR}"
+            echo "ARTIFACT_DIR=${ARTIFACT_DIR}"
+            echo "BAZEL_JOBS=${BAZEL_JOBS}"
+            echo "LOCAL_RAM_MB=${LOCAL_RAM_MB}"
+          } >> "${GITHUB_ENV}"
+
+          free -h
+          df -h
+
+      - name: Install host prerequisites and repo tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl git python3 binutils xz-utils gzip
+          mkdir -p "${HOME}/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "${HOME}/bin/repo"
+          chmod +x "${HOME}/bin/repo"
+          echo "${HOME}/bin" >> "${GITHUB_PATH}"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git config --global color.ui false
+
+      - name: Sync AOSP kernel manifest and pin common to android16-6.12-2026-03_r68
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${SRC_DIR}"
+
+          repo init \
+            -u https://android.googlesource.com/kernel/manifest \
+            -b common-android16-6.12-2026-03 \
+            --depth=1
+
+          # Only exclude projects verified NOT referenced by MODULE.bazel, WORKSPACE.bzlmod, or common/BUILD.bazel.
+          # Note: GBL projects (bootable/libbootloader, etc.) are intentionally kept because WORKSPACE.bzlmod loads @gbl.
+          mkdir -p .repo/local_manifests
+          cat <<'EOF' > .repo/local_manifests/prune.xml
+          <?xml version="1.0" encoding="UTF-8"?>
+          <manifest>
+            <remove-project name="kernel/common-modules/wonder" />
+            <remove-project name="kernel/common-modules/trusty" />
+            <remove-project name="platform/external/virtio-media" />
+            <remove-project name="kernel/common-modules/virtual-device" />
+            <remove-project name="platform/external/ltp" />
+          </manifest>
+          EOF
+
+          repo sync -c --no-tags --no-clone-bundle --optimized-fetch -j"$(nproc)"
+
+          # Dynamically resolve remote name in common and pin to exact stock tag/commit
+          REMOTE_NAME=$(git -C common remote | head -n 1)
+          echo "Detected common git remote: ${REMOTE_NAME}"
+          git -C common fetch --depth=1 "${REMOTE_NAME}" refs/tags/android16-6.12-2026-03_r68
+          git -C common checkout --detach FETCH_HEAD
+
+          EXPECTED_COMMIT="0a1dc0413ec7f42ad5924505ca2a519900ccf770"
+          ACTUAL_COMMIT=$(git -C common rev-parse HEAD)
+          echo "common HEAD: ${ACTUAL_COMMIT}"
+          if [ "${ACTUAL_COMMIT}" != "${EXPECTED_COMMIT}" ]; then
+            echo "ERROR: common HEAD (${ACTUAL_COMMIT}) does not match expected (${EXPECTED_COMMIT})"
+            exit 1
+          fi
+
+          echo "=== common/build.config.constants ==="
+          cat common/build.config.constants
+
+          echo "=== Prebuilt Clang Version ==="
+          CLANG_BIN=$(find prebuilts/clang/host/linux-x86 -maxdepth 3 -path '*/clang-r536225/bin/clang' -type f | head -n 1 || true)
+          if [ -n "${CLANG_BIN}" ]; then
+            "${CLANG_BIN}" --version
+          else
+            find prebuilts/clang/host/linux-x86 -maxdepth 2 -type d
+          fi
+
+          echo "=== Prebuilt Rustc Version ==="
+          RUSTC_BIN=$(find prebuilts/rust/linux-x86 -maxdepth 3 -path '*/bin/rustc' -type f | sort | tail -n 1 || true)
+          if [ -n "${RUSTC_BIN}" ]; then
+            "${RUSTC_BIN}" --version
+          else
+            find prebuilts/rust/linux-x86 -maxdepth 2 -type d
+          fi
+
+          echo "=== Disk & Memory AFTER repo sync ==="
+          df -h
+          free -h
+
+      - name: Build Stage 1 GKI (Kleaf --lto=none + ABI verification)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${SRC_DIR}"
+
+          echo "Running Kleaf build with:"
+          echo "  --output_user_root=${BAZEL_OUTPUT_USER_ROOT}"
+          echo "  --lto=none"
+          echo "  --jobs=${BAZEL_JOBS}"
+          echo "  --local_ram_resources=${LOCAL_RAM_MB}"
+          echo "  --destdir=${DIST_DIR}"
+
+          tools/bazel --output_user_root="${BAZEL_OUTPUT_USER_ROOT}" run \
+            --lto=none \
+            --jobs="${BAZEL_JOBS}" \
+            --local_ram_resources="${LOCAL_RAM_MB}" \
+            --verbose_failures \
+            //common:kernel_aarch64_abi_dist -- --destdir="${DIST_DIR}" \
+            2>&1 | tee "${DIAG_DIR}/build.log"
+
+      - name: Inspect outputs, extract .config, and generate diagnostics
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          {
+            echo "=== Disk Status ==="
+            df -h
+            echo ""
+            echo "=== Memory Status ==="
+            free -h
+            echo ""
+            echo "=== DIST_DIR contents ==="
+            ls -la "${DIST_DIR}" 2>&1 || true
+          } | tee "${DIAG_DIR}/disk_mem_status.txt"
+
+          IMAGE_PATH="${DIST_DIR}/Image"
+          if [ ! -f "${IMAGE_PATH}" ]; then
+            IMAGE_PATH=$(find "${DIST_DIR}" "${SRC_DIR}/out_abi" "${SRC_DIR}/bazel-bin" -name "Image" -type f 2>/dev/null | head -n 1 || true)
+          fi
+
+          STOCK_CFG="${GITHUB_WORKSPACE}/configs/stock_config.txt"
+
+          if [ -n "${IMAGE_PATH}" ] && [ -f "${IMAGE_PATH}" ]; then
+            echo "Found Image at: ${IMAGE_PATH}"
+            cp -f "${IMAGE_PATH}" "${ARTIFACT_DIR}/Image"
+
+            python3 - "${IMAGE_PATH}" "${DIAG_DIR}/extracted_config.txt" "${DIAG_DIR}/build_info.txt" "${STOCK_CFG}" "${DIAG_DIR}/key_flags.txt" <<'PYEOF'
+          import gzip
+          import hashlib
+          import io
+          import os
+          import re
+          import sys
+
+          image_path, cfg_out, info_out, stock_cfg_path, key_flags_out = sys.argv[1:6]
+          data = open(image_path, "rb").read()
+          size = len(data)
+          sha256 = hashlib.sha256(data).hexdigest().upper()
+          head4 = data[:4].hex().upper()
+          arm64_magic = data[0x38:0x3C].hex().lower() if size >= 0x3C else "N/A"
+
+          linux_ver_match = re.search(rb"Linux version [^\x00\r\n]+", data)
+          linux_ver = linux_ver_match.group(0).decode("utf-8", errors="replace") if linux_ver_match else "NOT_FOUND"
+
+          cfg_text = ""
+          start = data.find(b"IKCFG_ST")
+          end = data.find(b"IKCFG_ED", start + 8) if start != -1 else -1
+          if start != -1 and end != -1:
+              gz_blob = data[start + 8:end]
+              try:
+                  cfg_text = gzip.GzipFile(fileobj=io.BytesIO(gz_blob)).read().decode("utf-8", errors="replace")
+              except Exception as e:
+                  cfg_text = f"# ERROR decompressing IKCFG_ST: {e}\n"
+          else:
+              cfg_text = "# ERROR: IKCFG_ST / IKCFG_ED not found in Image\n"
+
+          with open(cfg_out, "w", encoding="utf-8") as f:
+              f.write(cfg_text)
+
+          def find_line(text, key):
+              for line in text.splitlines():
+                  if line.startswith(f"{key}=") or line == f"# {key} is not set":
+                      return line
+              return "<MISSING>"
+
+          cc_ver = find_line(cfg_text, "CONFIG_CC_VERSION_TEXT")
+          rustc_ver = find_line(cfg_text, "CONFIG_RUSTC_VERSION_TEXT")
+
+          with open(info_out, "w", encoding="utf-8") as f:
+              f.write(f"image_path={image_path}\n")
+              f.write(f"image_size={size}\n")
+              f.write(f"image_sha256={sha256}\n")
+              f.write(f"head_4bytes={head4}\n")
+              f.write(f"arm64_magic_0x38={arm64_magic} (expected: 41524d64)\n")
+              f.write(f"linux_version={linux_ver}\n")
+              f.write(f"{cc_ver}\n")
+              f.write(f"{rustc_ver}\n")
+
+          stock_text = open(stock_cfg_path, "r", encoding="utf-8").read() if os.path.exists(stock_cfg_path) else ""
+
+          keys = [
+              "CONFIG_ARM64_4K_PAGES",
+              "CONFIG_KASAN",
+              "CONFIG_KASAN_HW_TAGS",
+              "CONFIG_LTO_NONE",
+              "CONFIG_CFI_CLANG",
+              "CONFIG_CFI_ICALL_NORMALIZE_INTEGERS",
+              "CONFIG_MODVERSIONS",
+              "CONFIG_ASM_MODVERSIONS",
+              "CONFIG_TRIM_UNUSED_KSYMS",
+              "CONFIG_UNUSED_KSYMS_WHITELIST",
+              "CONFIG_MODULE_SIG_PROTECT",
+              "CONFIG_MODULE_SIG_PROTECT_LIST",
+              "CONFIG_MODULE_SIG_FORCE",
+              "CONFIG_SHADOW_CALL_STACK",
+              "CONFIG_ANDROID_KABI_RESERVE",
+              "CONFIG_RANDSTRUCT_NONE",
+              "CONFIG_RUST",
+              "CONFIG_SYSVIPC",
+              "CONFIG_CFG80211",
+              "CONFIG_DEFAULT_TCP_CONG",
+              "CONFIG_RCU_TRACE",
+              "CONFIG_AUTOFDO_CLANG",
+          ]
+
+          with open(key_flags_out, "w", encoding="utf-8") as f:
+              f.write("STATUS | KEY | BUILT | STOCK\n")
+              f.write("-------|-----|-------|------\n")
+              for k in keys:
+                  built_val = find_line(cfg_text, k)
+                  stock_val = find_line(stock_text, k)
+                  status = "MATCH" if built_val == stock_val else "DIFF"
+                  f.write(f"{status} | {k} | {built_val} | {stock_val}\n")
+          PYEOF
+
+            if [ -f "${STOCK_CFG}" ] && [ -f "${DIAG_DIR}/extracted_config.txt" ]; then
+              diff -u \
+                <(grep -E '^(CONFIG_|# CONFIG_)' "${STOCK_CFG}" || true) \
+                <(grep -E '^(CONFIG_|# CONFIG_)' "${DIAG_DIR}/extracted_config.txt" || true) \
+                > "${DIAG_DIR}/config_diff.txt" || true
+            fi
+
+            echo "=== build_info.txt ==="
+            cat "${DIAG_DIR}/build_info.txt"
+            echo "=== key_flags.txt ==="
+            cat "${DIAG_DIR}/key_flags.txt"
+          else
+            echo "Image was not produced; recording diagnostic summary only." | tee "${DIAG_DIR}/build_info.txt"
+          fi
+
+          # Copy diagnostic files into ARTIFACT_DIR
+          for f in \
+            "${DIAG_DIR}/build_info.txt" \
+            "${DIAG_DIR}/key_flags.txt" \
+            "${DIAG_DIR}/config_diff.txt" \
+            "${DIAG_DIR}/extracted_config.txt" \
+            "${DIAG_DIR}/disk_mem_status.txt" \
+            "${DIAG_DIR}/build.log"; do
+            [ -f "${f}" ] && cp -f "${f}" "${ARTIFACT_DIR}/"
+          done
+
+          # Collect kernel/ABI outputs if present in DIST_DIR or Bazel output dirs
+          for name in \
+            Module.symvers \
+            abi.stg \
+            abi_symbollist \
+            abi_symbollist.raw \
+            abi.diff \
+            abi.report.short \
+            abi.prop; do
+            FOUND=$(find "${DIST_DIR}" "${SRC_DIR}/out_abi" "${SRC_DIR}/bazel-bin/common" -maxdepth 4 -name "${name}" -type f 2>/dev/null | head -n 1 || true)
+            if [ -n "${FOUND}" ] && [ -f "${FOUND}" ]; then
+              cp -f "${FOUND}" "${ARTIFACT_DIR}/${name}"
+            fi
+          done
+
+          echo "=== Final ARTIFACT_DIR contents ==="
+          ls -lh "${ARTIFACT_DIR}"
+
+      - name: Upload Stage 1 artifacts and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: stage1-gki-6.12.69-artifacts
+          path: ${{ env.ARTIFACT_DIR }}
+          if-no-files-found: warn
+          retention-days: 14
