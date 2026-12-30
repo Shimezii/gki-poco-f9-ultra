@@ -292,12 +292,13 @@ jobs:
 
           # Save original copies for sukisu_compat.diff
           cp -f "${SRC_DIR}/common/drivers/kernelsu/runtime/ksud.c" "${DIAG_DIR}/ksud.c.orig"
+          cp -f "${SRC_DIR}/common/drivers/kernelsu/hook/lsm_hook.c" "${DIAG_DIR}/lsm_hook.c.orig"
           cp -f "${SRC_DIR}/common/drivers/kernelsu/Makefile" "${DIAG_DIR}/ksu_Makefile.orig"
 
-          python3 - "${SRC_DIR}/common/drivers/kernelsu/runtime/ksud.c" "${SRC_DIR}/common/drivers/kernelsu/Makefile" "${SUKISU_VERSION}" "${SUKISU_VERSION_FULL}" <<'PYEOF'
+          python3 - "${SRC_DIR}/common/drivers/kernelsu/runtime/ksud.c" "${SRC_DIR}/common/drivers/kernelsu/hook/lsm_hook.c" "${SRC_DIR}/common/drivers/kernelsu/Makefile" "${SUKISU_VERSION}" "${SUKISU_VERSION_FULL}" <<'PYEOF'
           import sys
 
-          ksud_path, mk_path, ksu_ver, ksu_ver_full = sys.argv[1:5]
+          ksud_path, lsm_path, mk_path, ksu_ver, ksu_ver_full = sys.argv[1:6]
 
           # (a) Fix ksu_handle_sys_read signature & remove return 0;
           ksud = open(ksud_path, "r", encoding="utf-8").read()
@@ -326,6 +327,72 @@ jobs:
               sys.stderr.write("ERROR: failed to match ksu_handle_sys_read block in ksud.c\n")
               sys.exit(1)
           open(ksud_path, "w", encoding="utf-8").write(ksud.replace(old_fn, new_fn, 1))
+
+          # (a2) Fix lsm_hook.c for Linux 6.12+: avoid security_add_hooks() char* mismatch
+          #      and MAX_LSM_COUNT (5/5 full in GKI 6.12) boot panic without altering lsm_count.h / abi.stg
+          lsm = open(lsm_path, "r", encoding="utf-8").read()
+          old_lsm = (
+              "static struct security_hook_list ksu_hooks[] = {\n"
+              "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 10, 0) || defined(CONFIG_IS_HW_HISI) ||                                     \\\n"
+              "    defined(CONFIG_KSU_ALLOWLIST_WORKAROUND)\n"
+              "    LSM_HOOK_INIT(key_permission, ksu_key_permission),\n"
+              "#endif\n"
+              "#ifndef CONFIG_KSU_SUSFS\n"
+              "    LSM_HOOK_INIT(task_fix_setuid, ksu_task_fix_setuid),\n"
+              "#endif\n"
+              "    LSM_HOOK_INIT(file_permission, ksu_mount_hide_file_permission),\n"
+              "};\n"
+              "\n"
+              "void __init ksu_lsm_hook_init(void)\n"
+              "{\n"
+              "#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)\n"
+              '    security_add_hooks(ksu_hooks, ARRAY_SIZE(ksu_hooks), "ksu");\n'
+              "#else\n"
+              "    // https://elixir.bootlin.com/linux/v4.10.17/source/include/linux/lsm_hooks.h#L1892\n"
+              "    security_add_hooks(ksu_hooks, ARRAY_SIZE(ksu_hooks));\n"
+              "#endif\n"
+              '    pr_info("LSM hooks initialized.\\n");\n'
+              "}\n"
+          )
+          new_lsm = (
+              "#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)\n"
+              "static struct security_hook_list ksu_hooks[] = {\n"
+              "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 10, 0) || defined(CONFIG_IS_HW_HISI) ||                                     \\\n"
+              "    defined(CONFIG_KSU_ALLOWLIST_WORKAROUND)\n"
+              "    LSM_HOOK_INIT(key_permission, ksu_key_permission),\n"
+              "#endif\n"
+              "#ifndef CONFIG_KSU_SUSFS\n"
+              "    LSM_HOOK_INIT(task_fix_setuid, ksu_task_fix_setuid),\n"
+              "#endif\n"
+              "    LSM_HOOK_INIT(file_permission, ksu_mount_hide_file_permission),\n"
+              "};\n"
+              "#endif\n"
+              "\n"
+              "void __init ksu_lsm_hook_init(void)\n"
+              "{\n"
+              "#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)\n"
+              '    pr_info("LSM hooks skipped on Linux 6.12+ (MAX_LSM_COUNT full; SUSFS inline hooks active).\\n");\n'
+              "#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)\n"
+              "    static const struct lsm_id ksu_lsmid = {\n"
+              '        .name = "ksu",\n'
+              "        .id = LSM_ID_UNDEF,\n"
+              "    };\n"
+              "    security_add_hooks(ksu_hooks, ARRAY_SIZE(ksu_hooks), &ksu_lsmid);\n"
+              '    pr_info("LSM hooks initialized.\\n");\n'
+              "#elif LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)\n"
+              '    security_add_hooks(ksu_hooks, ARRAY_SIZE(ksu_hooks), "ksu");\n'
+              '    pr_info("LSM hooks initialized.\\n");\n'
+              "#else\n"
+              "    // https://elixir.bootlin.com/linux/v4.10.17/source/include/linux/lsm_hooks.h#L1892\n"
+              "    security_add_hooks(ksu_hooks, ARRAY_SIZE(ksu_hooks));\n"
+              '    pr_info("LSM hooks initialized.\\n");\n'
+              "#endif\n"
+              "}\n"
+          )
+          if lsm.count(old_lsm) != 1:
+              sys.stderr.write("ERROR: failed to match security_add_hooks block in lsm_hook.c\n")
+              sys.exit(1)
+          open(lsm_path, "w", encoding="utf-8").write(lsm.replace(old_lsm, new_lsm, 1))
 
           # (b) Pin KSU_VERSION & KSU_VERSION_FULL and (c) force KSU_NO_PREINIT consistently
           mk = open(mk_path, "r", encoding="utf-8").read()
@@ -356,6 +423,7 @@ jobs:
 
           {
             diff -u "${DIAG_DIR}/ksud.c.orig" "${SRC_DIR}/common/drivers/kernelsu/runtime/ksud.c" || true
+            diff -u "${DIAG_DIR}/lsm_hook.c.orig" "${SRC_DIR}/common/drivers/kernelsu/hook/lsm_hook.c" || true
             diff -u "${DIAG_DIR}/ksu_Makefile.orig" "${SRC_DIR}/common/drivers/kernelsu/Makefile" || true
           } | tee "${DIAG_DIR}/sukisu_compat.diff"
 
