@@ -41,10 +41,10 @@ jobs:
           free -h
 
           # Pick mount point with largest available space among /mnt and /
-          ROOT_AVAIL=$(df -PB1 --output=avail / | tail -n 1 | tr -d ' ')
+          ROOT_AVAIL=$(df -B1 --output=avail / | tail -n 1 | tr -d ' ')
           MNT_AVAIL=0
           if mountpoint -q /mnt 2>/dev/null; then
-            MNT_AVAIL=$(df -PB1 --output=avail /mnt | tail -n 1 | tr -d ' ')
+            MNT_AVAIL=$(df -B1 --output=avail /mnt | tail -n 1 | tr -d ' ')
           fi
 
           if [ "${MNT_AVAIL}" -gt "${ROOT_AVAIL}" ]; then
