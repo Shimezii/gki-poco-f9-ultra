@@ -1,4 +1,4 @@
-name: Stage 1 - Build Stock Baseline GKI 6.12.69
+name: Stage 1b - Build Stock Baseline GKI 6.12.69 (No MODULE_SIG_PROTECT)
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build-stage1-gki:
-    name: Build GKI 6.12.69 (android16-6.12-2026-03_r68)
+    name: Build GKI 6.12.69 Stage 1b (android16-6.12-2026-03_r68)
     runs-on: ubuntu-24.04
     timeout-minutes: 180
 
@@ -170,6 +170,45 @@ jobs:
             exit 1
           fi
 
+          # Stage 1b minimal change (Method A): remove protected_module_names_list from kernel_aarch64 only
+          python3 - common/BUILD.bazel <<'PYEOF'
+          import sys
+
+          path = sys.argv[1]
+          with open(path, "r", encoding="utf-8") as f:
+              lines = f.readlines()
+
+          in_kernel_aarch64 = False
+          removed = 0
+          out = []
+          target_line = '    protected_module_names_list = ":gki_aarch64_protected_module_names",\n'
+
+          for line in lines:
+              if line.strip() == 'name = "kernel_aarch64",':
+                  in_kernel_aarch64 = True
+              elif in_kernel_aarch64 and line.startswith(")"):
+                  in_kernel_aarch64 = False
+
+              if in_kernel_aarch64 and line == target_line:
+                  removed += 1
+                  continue
+              out.append(line)
+
+          if removed != 1:
+              sys.stderr.write(f"ERROR: expected to remove 1 line in kernel_aarch64 block, removed={removed}\n")
+              sys.exit(1)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.writelines(out)
+          PYEOF
+
+          echo "=== git -C common diff BUILD.bazel ==="
+          git -C common diff BUILD.bazel | tee "${DIAG_DIR}/common_build_bazel.diff"
+          if [ ! -s "${DIAG_DIR}/common_build_bazel.diff" ]; then
+            echo "ERROR: common/BUILD.bazel diff is empty"
+            exit 1
+          fi
+
           echo "=== common/build.config.constants ==="
           cat common/build.config.constants
 
@@ -193,7 +232,7 @@ jobs:
           df -h
           free -h
 
-      - name: Build Stage 1 GKI (Kleaf --lto=none + ABI verification)
+      - name: Build Stage 1b GKI (Kleaf --lto=none + ABI verification)
         shell: bash
         run: |
           set -euo pipefail
@@ -203,13 +242,13 @@ jobs:
           echo "  --output_user_root=${BAZEL_OUTPUT_USER_ROOT}"
           echo "  --lto=none"
           echo "  --jobs=${BAZEL_JOBS}"
-          echo "  --local_ram_resources=${LOCAL_RAM_MB}"
+          echo "  --local_resources=memory=${LOCAL_RAM_MB}"
           echo "  --destdir=${DIST_DIR}"
 
           tools/bazel --output_user_root="${BAZEL_OUTPUT_USER_ROOT}" run \
             --lto=none \
             --jobs="${BAZEL_JOBS}" \
-            --local_ram_resources="${LOCAL_RAM_MB}" \
+            --local_resources=memory="${LOCAL_RAM_MB}" \
             --verbose_failures \
             //common:kernel_aarch64_abi_dist -- --destdir="${DIST_DIR}" \
             2>&1 | tee "${DIAG_DIR}/build.log"
@@ -323,11 +362,32 @@ jobs:
           with open(key_flags_out, "w", encoding="utf-8") as f:
               f.write("STATUS | KEY | BUILT | STOCK\n")
               f.write("-------|-----|-------|------\n")
+              unexpected = []
               for k in keys:
                   built_val = find_line(cfg_text, k)
                   stock_val = find_line(stock_text, k)
-                  status = "MATCH" if built_val == stock_val else "DIFF"
+                  if k == "CONFIG_MODULE_SIG_PROTECT":
+                      ok = built_val in ("<MISSING>", "# CONFIG_MODULE_SIG_PROTECT is not set")
+                      status = "EXPECTED_STAGE1B" if ok else "UNEXPECTED"
+                      if not ok:
+                          unexpected.append(k)
+                  elif k == "CONFIG_MODULE_SIG_PROTECT_LIST":
+                      ok = built_val == 'CONFIG_MODULE_SIG_PROTECT_LIST=""'
+                      status = "EXPECTED_STAGE1B" if ok else "UNEXPECTED"
+                      if not ok:
+                          unexpected.append(k)
+                  else:
+                      ok = built_val == stock_val
+                      status = "MATCH" if ok else "DIFF"
+                      if not ok:
+                          unexpected.append(k)
                   f.write(f"{status} | {k} | {built_val} | {stock_val}\n")
+
+              f.write("\n--- Stage 1b Key Flag Check ---\n")
+              if unexpected:
+                  f.write("UNEXPECTED_KEY_FLAGS=" + ",".join(unexpected) + "\n")
+              else:
+                  f.write("ALL_KEY_FLAGS_OK=true\n")
           PYEOF
 
             if [ -f "${STOCK_CFG}" ] && [ -f "${DIAG_DIR}/extracted_config.txt" ]; then
@@ -335,6 +395,19 @@ jobs:
                 <(grep -E '^(CONFIG_|# CONFIG_)' "${STOCK_CFG}" || true) \
                 <(grep -E '^(CONFIG_|# CONFIG_)' "${DIAG_DIR}/extracted_config.txt" || true) \
                 > "${DIAG_DIR}/config_diff.txt" || true
+
+              {
+                echo ""
+                echo "--- Stage 1b Config Diff Scope Check ---"
+                UNEXPECTED_DIFF=$(grep -E '^[+-](CONFIG_|# CONFIG_)' "${DIAG_DIR}/config_diff.txt" \
+                  | grep -Ev '^[+-](# )?(CONFIG_FRAME_WARN|CONFIG_MODULE_SIG_PROTECT|CONFIG_MODULE_SIG_PROTECT_LIST)(=| is not set)' || true)
+                if [ -n "${UNEXPECTED_DIFF}" ]; then
+                  echo "UNEXPECTED_CONFIG_DIFF_FOUND=true"
+                  echo "${UNEXPECTED_DIFF}"
+                else
+                  echo "UNEXPECTED_CONFIG_DIFF_FOUND=false (diff limited to CONFIG_FRAME_WARN / CONFIG_MODULE_SIG_PROTECT*)"
+                fi
+              } >> "${DIAG_DIR}/key_flags.txt"
             fi
 
             echo "=== build_info.txt ==="
@@ -352,6 +425,7 @@ jobs:
             "${DIAG_DIR}/config_diff.txt" \
             "${DIAG_DIR}/extracted_config.txt" \
             "${DIAG_DIR}/disk_mem_status.txt" \
+            "${DIAG_DIR}/common_build_bazel.diff" \
             "${DIAG_DIR}/build.log"; do
             [ -f "${f}" ] && cp -f "${f}" "${ARTIFACT_DIR}/"
           done
@@ -374,11 +448,11 @@ jobs:
           echo "=== Final ARTIFACT_DIR contents ==="
           ls -lh "${ARTIFACT_DIR}"
 
-      - name: Upload Stage 1 artifacts and diagnostics
+      - name: Upload Stage 1b artifacts and diagnostics
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: stage1-gki-6.12.69-artifacts
+          name: stage1b-gki-6.12.69-artifacts
           path: ${{ env.ARTIFACT_DIR }}
           if-no-files-found: warn
           retention-days: 14
