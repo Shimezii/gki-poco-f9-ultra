@@ -359,7 +359,8 @@ jobs:
             diff -u "${DIAG_DIR}/ksu_Makefile.orig" "${SRC_DIR}/common/drivers/kernelsu/Makefile" || true
           } | tee "${DIAG_DIR}/sukisu_compat.diff"
 
-          # 4. Copy SUSFS source/headers and apply 50_add_susfs_in_gki-android16-6.12.patch with --fuzz=0
+          # 4. Copy SUSFS source/headers and re-aim stale show_smap(s) hunks
+          #    before applying 50_add_susfs_in_gki-android16-6.12.patch.
           cp -a "${EXT_DIR}/susfs4ksu/kernel_patches/fs/." "${SRC_DIR}/common/fs/"
           cp -a "${EXT_DIR}/susfs4ksu/kernel_patches/include/linux/." "${SRC_DIR}/common/include/linux/"
 
@@ -368,7 +369,12 @@ jobs:
           echo "SUSFS_VERSION=${SUSFS_VERSION}" >> "${GITHUB_ENV}"
 
           PATCH_FILE="${EXT_DIR}/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android16-6.12.patch"
+          REAIM_PATCH="${GITHUB_WORKSPACE}/configs/susfs-6.12-reaim.patch"
           cd "${SRC_DIR}/common"
+
+          echo "=== Re-aiming pinned SUSFS patch for Android 16 6.12 ===" | tee "${DIAG_DIR}/patch_reaim.log"
+          patch --dry-run --forward --batch --fuzz=0 "${PATCH_FILE}" < "${REAIM_PATCH}" 2>&1 | tee -a "${DIAG_DIR}/patch_reaim.log"
+          patch --forward --batch --fuzz=0 "${PATCH_FILE}" < "${REAIM_PATCH}" 2>&1 | tee -a "${DIAG_DIR}/patch_reaim.log"
 
           echo "=== Running patch --dry-run -p1 --fuzz=0 ===" | tee "${DIAG_DIR}/patch_apply.log"
           patch --dry-run -p1 --fuzz=0 < "${PATCH_FILE}" 2>&1 | tee -a "${DIAG_DIR}/patch_apply.log"
