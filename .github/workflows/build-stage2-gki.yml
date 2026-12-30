@@ -1,0 +1,655 @@
+name: Stage 2a - Build GKI 6.12.69 + SukiSU-Nova (builtin) + SUSFS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SUKISU_REPO: https://github.com/SukiSU-Nova/SukiSU-Nova.git
+  SUKISU_BRANCH: builtin
+  SUKISU_COMMIT: 4bec532dd447e2852aa8932afa768255350c103a
+  SUKISU_VERSION: "35134"
+  SUKISU_VERSION_FULL: "v3.0.0-4bec532d@builtin"
+  SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+  SUSFS_BRANCH: gki-android16-6.12
+  SUSFS_COMMIT: b98fcee22aca27bf4ca44f6bffd0008f7bcbfa6a
+
+jobs:
+  build-stage2a-gki:
+    name: Build GKI 6.12.69 Stage 2a (SukiSU-Nova + SUSFS)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Free runner disk space and select largest volume
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Disk & Memory BEFORE cleanup ==="
+          df -h
+          free -h
+
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift \
+            /usr/local/.ghcup \
+            /usr/local/julia* || true
+          sudo docker system prune -af --volumes || true
+
+          echo "=== Disk & Memory AFTER cleanup ==="
+          df -h
+          free -h
+
+          ROOT_AVAIL=$(df -B1 --output=avail / | tail -n 1 | tr -d ' ')
+          MNT_AVAIL=0
+          if mountpoint -q /mnt 2>/dev/null; then
+            MNT_AVAIL=$(df -B1 --output=avail /mnt | tail -n 1 | tr -d ' ')
+          fi
+
+          if [ "${MNT_AVAIL}" -gt "${ROOT_AVAIL}" ]; then
+            BASE_VOL="/mnt"
+            MAX_AVAIL="${MNT_AVAIL}"
+          else
+            BASE_VOL="/tmp"
+            MAX_AVAIL="${ROOT_AVAIL}"
+          fi
+
+          BUILD_ROOT="${BASE_VOL}/gki-stage2a-work"
+          SRC_DIR="${BUILD_ROOT}/src"
+          EXT_DIR="${BUILD_ROOT}/ext"
+          BAZEL_OUTPUT_USER_ROOT="${BUILD_ROOT}/bazel_out"
+          DIST_DIR="${BUILD_ROOT}/dist"
+          DIAG_DIR="${BUILD_ROOT}/diag"
+          ARTIFACT_DIR="${BUILD_ROOT}/artifacts"
+
+          sudo mkdir -p "${SRC_DIR}" "${EXT_DIR}" "${BAZEL_OUTPUT_USER_ROOT}" "${DIST_DIR}" "${DIAG_DIR}" "${ARTIFACT_DIR}"
+          sudo chown -R "$(id -u):$(id -g)" "${BUILD_ROOT}"
+
+          AVAIL_GB=$((MAX_AVAIL / 1024 / 1024 / 1024))
+          echo "Selected volume: ${BASE_VOL} (${AVAIL_GB} GB available)"
+          SWAP_GB=0
+          if [ "${AVAIL_GB}" -ge 45 ]; then
+            SWAP_GB=8
+          elif [ "${AVAIL_GB}" -ge 30 ]; then
+            SWAP_GB=4
+          fi
+
+          if [ "${SWAP_GB}" -gt 0 ]; then
+            echo "Creating ${SWAP_GB}G swapfile at ${BUILD_ROOT}/swapfile..."
+            if sudo fallocate -l "${SWAP_GB}G" "${BUILD_ROOT}/swapfile" && \
+               sudo chmod 600 "${BUILD_ROOT}/swapfile" && \
+               sudo mkswap "${BUILD_ROOT}/swapfile" && \
+               sudo swapon "${BUILD_ROOT}/swapfile"; then
+              echo "Swap enabled successfully."
+            else
+              echo "Warning: failed to enable swapfile; continuing without extra swap."
+              sudo rm -f "${BUILD_ROOT}/swapfile" || true
+            fi
+          fi
+
+          NPROC=$(nproc)
+          TOTAL_MEM_MB=$(free -m | awk '/^Mem:/{print $2}')
+          LOCAL_RAM_MB=$((TOTAL_MEM_MB * 75 / 100))
+          if [ "${LOCAL_RAM_MB}" -lt 4096 ]; then
+            LOCAL_RAM_MB=4096
+          fi
+          BAZEL_JOBS="${NPROC}"
+          if [ "${BAZEL_JOBS}" -gt 4 ]; then
+            BAZEL_JOBS=4
+          fi
+
+          echo "NPROC=${NPROC}, TOTAL_MEM_MB=${TOTAL_MEM_MB}, LOCAL_RAM_MB=${LOCAL_RAM_MB}, BAZEL_JOBS=${BAZEL_JOBS}"
+          {
+            echo "BUILD_ROOT=${BUILD_ROOT}"
+            echo "SRC_DIR=${SRC_DIR}"
+            echo "EXT_DIR=${EXT_DIR}"
+            echo "BAZEL_OUTPUT_USER_ROOT=${BAZEL_OUTPUT_USER_ROOT}"
+            echo "DIST_DIR=${DIST_DIR}"
+            echo "DIAG_DIR=${DIAG_DIR}"
+            echo "ARTIFACT_DIR=${ARTIFACT_DIR}"
+            echo "BAZEL_JOBS=${BAZEL_JOBS}"
+            echo "LOCAL_RAM_MB=${LOCAL_RAM_MB}"
+          } >> "${GITHUB_ENV}"
+
+          free -h
+          df -h
+
+      - name: Install host prerequisites and repo tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl git python3 binutils xz-utils gzip patch rsync
+          mkdir -p "${HOME}/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "${HOME}/bin/repo"
+          chmod +x "${HOME}/bin/repo"
+          echo "${HOME}/bin" >> "${GITHUB_PATH}"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git config --global color.ui false
+
+      - name: Sync AOSP kernel manifest and pin common to android16-6.12-2026-03_r68
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${SRC_DIR}"
+
+          repo init \
+            -u https://android.googlesource.com/kernel/manifest \
+            -b common-android16-6.12-2026-03 \
+            --depth=1
+
+          mkdir -p .repo/local_manifests
+          cat <<'EOF' > .repo/local_manifests/prune.xml
+          <?xml version="1.0" encoding="UTF-8"?>
+          <manifest>
+            <remove-project name="kernel/common-modules/wonder" />
+            <remove-project name="kernel/common-modules/trusty" />
+            <remove-project name="platform/external/virtio-media" />
+            <remove-project name="kernel/common-modules/virtual-device" />
+            <remove-project name="platform/external/ltp" />
+          </manifest>
+          EOF
+
+          repo sync -c --no-tags --no-clone-bundle --optimized-fetch -j"$(nproc)"
+
+          REMOTE_NAME=$(git -C common remote | head -n 1)
+          echo "Detected common git remote: ${REMOTE_NAME}"
+          git -C common fetch --depth=1 "${REMOTE_NAME}" refs/tags/android16-6.12-2026-03_r68
+          git -C common checkout --detach FETCH_HEAD
+
+          EXPECTED_COMMIT="0a1dc0413ec7f42ad5924505ca2a519900ccf770"
+          ACTUAL_COMMIT=$(git -C common rev-parse HEAD)
+          echo "common HEAD: ${ACTUAL_COMMIT}"
+          if [ "${ACTUAL_COMMIT}" != "${EXPECTED_COMMIT}" ]; then
+            echo "ERROR: common HEAD (${ACTUAL_COMMIT}) does not match expected (${EXPECTED_COMMIT})"
+            exit 1
+          fi
+
+          # Stage 1b baseline: remove protected_module_names_list from kernel_aarch64 only
+          python3 - common/BUILD.bazel <<'PYEOF'
+          import sys
+
+          path = sys.argv[1]
+          with open(path, "r", encoding="utf-8") as f:
+              lines = f.readlines()
+
+          in_kernel_aarch64 = False
+          removed = 0
+          out = []
+          target_line = '    protected_module_names_list = ":gki_aarch64_protected_module_names",\n'
+
+          for line in lines:
+              if line.strip() == 'name = "kernel_aarch64",':
+                  in_kernel_aarch64 = True
+              elif in_kernel_aarch64 and line.startswith(")"):
+                  in_kernel_aarch64 = False
+
+              if in_kernel_aarch64 and line == target_line:
+                  removed += 1
+                  continue
+              out.append(line)
+
+          if removed != 1:
+              sys.stderr.write(f"ERROR: expected to remove 1 line in kernel_aarch64 block, removed={removed}\n")
+              sys.exit(1)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.writelines(out)
+          PYEOF
+
+          echo "=== git -C common diff BUILD.bazel ==="
+          git -C common diff BUILD.bazel | tee "${DIAG_DIR}/common_build_bazel.diff"
+          if [ ! -s "${DIAG_DIR}/common_build_bazel.diff" ]; then
+            echo "ERROR: common/BUILD.bazel diff is empty"
+            exit 1
+          fi
+
+          echo "=== common/build.config.constants ==="
+          cat common/build.config.constants
+
+          echo "=== Prebuilt Clang & Rustc Versions ==="
+          CLANG_BIN=$(find prebuilts/clang/host/linux-x86 -maxdepth 3 -path '*/clang-r536225/bin/clang' -type f | head -n 1 || true)
+          [ -n "${CLANG_BIN}" ] && "${CLANG_BIN}" --version
+          RUSTC_BIN=$(find prebuilts/rust/linux-x86 -maxdepth 3 -path '*/bin/rustc' -type f | sort | tail -n 1 || true)
+          [ -n "${RUSTC_BIN}" ] && "${RUSTC_BIN}" --version
+
+      - name: Integrate SukiSU-Nova (builtin) and SUSFS (gki-android16-6.12)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 1. Fetch pinned SukiSU-Nova (builtin) and susfs4ksu (gki-android16-6.12)
+          mkdir -p "${EXT_DIR}/SukiSU-Nova" "${EXT_DIR}/susfs4ksu"
+
+          git -C "${EXT_DIR}/SukiSU-Nova" init
+          git -C "${EXT_DIR}/SukiSU-Nova" remote add origin "${SUKISU_REPO}"
+          git -C "${EXT_DIR}/SukiSU-Nova" fetch --depth=1 origin "${SUKISU_COMMIT}"
+          git -C "${EXT_DIR}/SukiSU-Nova" checkout --detach FETCH_HEAD
+          ACTUAL_SUKISU=$(git -C "${EXT_DIR}/SukiSU-Nova" rev-parse HEAD)
+          echo "SukiSU-Nova HEAD: ${ACTUAL_SUKISU}"
+          if [ "${ACTUAL_SUKISU}" != "${SUKISU_COMMIT}" ]; then
+            echo "ERROR: SukiSU-Nova HEAD mismatch"
+            exit 1
+          fi
+
+          git -C "${EXT_DIR}/susfs4ksu" init
+          git -C "${EXT_DIR}/susfs4ksu" remote add origin "${SUSFS_REPO}"
+          git -C "${EXT_DIR}/susfs4ksu" fetch --depth=1 origin "${SUSFS_COMMIT}"
+          git -C "${EXT_DIR}/susfs4ksu" checkout --detach FETCH_HEAD
+          ACTUAL_SUSFS=$(git -C "${EXT_DIR}/susfs4ksu" rev-parse HEAD)
+          echo "susfs4ksu HEAD: ${ACTUAL_SUSFS}"
+          if [ "${ACTUAL_SUSFS}" != "${SUSFS_COMMIT}" ]; then
+            echo "ERROR: susfs4ksu HEAD mismatch"
+            exit 1
+          fi
+
+          # 2. Copy SukiSU-Nova kernel/ as real files (no symlink, no .git) into common/drivers/kernelsu
+          rm -rf "${SRC_DIR}/common/drivers/kernelsu"
+          rsync -a --exclude='.git' --exclude='.gitignore' --exclude='.clang-format' --exclude='.clangd' \
+            "${EXT_DIR}/SukiSU-Nova/kernel/" "${SRC_DIR}/common/drivers/kernelsu/"
+
+          # Hook kernelsu into common/drivers/Makefile and common/drivers/Kconfig
+          grep -q 'kernelsu' "${SRC_DIR}/common/drivers/Makefile" || \
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "${SRC_DIR}/common/drivers/Makefile"
+
+          if ! grep -q 'source "drivers/kernelsu/Kconfig"' "${SRC_DIR}/common/drivers/Kconfig"; then
+            python3 - "${SRC_DIR}/common/drivers/Kconfig" <<'PYEOF'
+          import sys
+          p = sys.argv[1]
+          text = open(p, "r", encoding="utf-8").read()
+          idx = text.rfind("endmenu")
+          if idx == -1:
+              sys.stderr.write("ERROR: endmenu not found in drivers/Kconfig\n")
+              sys.exit(1)
+          new_text = text[:idx] + 'source "drivers/kernelsu/Kconfig"\n' + text[idx:]
+          open(p, "w", encoding="utf-8").write(new_text)
+          PYEOF
+          fi
+
+          # 3. Verify and apply minimal compatibility fixes to SukiSU-Nova builtin:
+          #    (a) Match ksu_handle_sys_read(unsigned int fd) void signature with susfs4ksu v2.4.0
+          #    (b) Explicitly pin KSU_VERSION / KSU_VERSION_FULL (prevent 13000 fallback in Bazel sandbox)
+          #    (c) Consistently disable optional preinit via KSU_NO_PREINIT across drivers/kernelsu & fs/exec.c
+          echo "=== Verifying ksu_handle_sys_read occurrences in drivers/kernelsu ==="
+          KSUD_HITS=$(grep -rn 'ksu_handle_sys_read' "${SRC_DIR}/common/drivers/kernelsu/")
+          echo "${KSUD_HITS}"
+          HIT_COUNT=$(printf '%s\n' "${KSUD_HITS}" | wc -l)
+          if [ "${HIT_COUNT}" -ne 1 ]; then
+            echo "ERROR: expected exactly 1 occurrence of ksu_handle_sys_read in drivers/kernelsu, found ${HIT_COUNT}"
+            exit 1
+          fi
+
+          # Save original copies for sukisu_compat.diff
+          cp -f "${SRC_DIR}/common/drivers/kernelsu/runtime/ksud.c" "${DIAG_DIR}/ksud.c.orig"
+          cp -f "${SRC_DIR}/common/drivers/kernelsu/Makefile" "${DIAG_DIR}/ksu_Makefile.orig"
+
+          python3 - "${SRC_DIR}/common/drivers/kernelsu/runtime/ksud.c" "${SRC_DIR}/common/drivers/kernelsu/Makefile" "${SUKISU_VERSION}" "${SUKISU_VERSION_FULL}" <<'PYEOF'
+          import sys
+
+          ksud_path, mk_path, ksu_ver, ksu_ver_full = sys.argv[1:5]
+
+          # (a) Fix ksu_handle_sys_read signature & remove return 0;
+          ksud = open(ksud_path, "r", encoding="utf-8").read()
+          old_fn = (
+              "int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr)\n"
+              "{\n"
+              "    struct file *file = fget(fd);\n"
+              "    if (file) {\n"
+              "        ksu_install_rc_hook(file);\n"
+              "        fput(file);\n"
+              "    }\n"
+              "    return 0;\n"
+              "}\n"
+          )
+          new_fn = (
+              "void ksu_handle_sys_read(unsigned int fd)\n"
+              "{\n"
+              "    struct file *file = fget(fd);\n"
+              "    if (file) {\n"
+              "        ksu_install_rc_hook(file);\n"
+              "        fput(file);\n"
+              "    }\n"
+              "}\n"
+          )
+          if ksud.count(old_fn) != 1:
+              sys.stderr.write("ERROR: failed to match ksu_handle_sys_read block in ksud.c\n")
+              sys.exit(1)
+          open(ksud_path, "w", encoding="utf-8").write(ksud.replace(old_fn, new_fn, 1))
+
+          # (b) Pin KSU_VERSION & KSU_VERSION_FULL and (c) force KSU_NO_PREINIT consistently
+          mk = open(mk_path, "r", encoding="utf-8").read()
+
+          old_preinit_cond = "ifneq ($(wildcard $(KSU_UAPI_INC)/linux/unistd.h),)"
+          new_preinit_cond = "ifeq (0,1) # Disabled in Kleaf hermetic build; paired with CFLAGS_exec.o += -DKSU_NO_PREINIT"
+          if mk.count(old_preinit_cond) != 1:
+              sys.stderr.write("ERROR: failed to match preinit condition in kernelsu/Makefile\n")
+              sys.exit(1)
+          mk = mk.replace(old_preinit_cond, new_preinit_cond, 1)
+
+          old_ver = "KSU_VERSION     := $(if $(LOCAL_COUNT),$(shell expr $(VERSION_BASE) + $(LOCAL_COUNT) - $(VERSION_OFFSET)),13000)"
+          new_ver = f"KSU_VERSION     := {ksu_ver}"
+          if mk.count(old_ver) != 1:
+              sys.stderr.write("ERROR: failed to match KSU_VERSION line in kernelsu/Makefile\n")
+              sys.exit(1)
+          mk = mk.replace(old_ver, new_ver, 1)
+
+          old_ver_full = 'KSU_VERSION_FULL := $(if $(call git_short_sha),v$(VERSION_TAG)-$(call git_short_sha)@$(call git_branch),v$(VERSION_TAG)-$(REPO_NAME)-unknown@unknown)'
+          new_ver_full = f"KSU_VERSION_FULL := {ksu_ver_full}"
+          if mk.count(old_ver_full) != 1:
+              sys.stderr.write("ERROR: failed to match KSU_VERSION_FULL line in kernelsu/Makefile\n")
+              sys.exit(1)
+          mk = mk.replace(old_ver_full, new_ver_full, 1)
+
+          open(mk_path, "w", encoding="utf-8").write(mk)
+          PYEOF
+
+          {
+            diff -u "${DIAG_DIR}/ksud.c.orig" "${SRC_DIR}/common/drivers/kernelsu/runtime/ksud.c" || true
+            diff -u "${DIAG_DIR}/ksu_Makefile.orig" "${SRC_DIR}/common/drivers/kernelsu/Makefile" || true
+          } | tee "${DIAG_DIR}/sukisu_compat.diff"
+
+          # 4. Copy SUSFS source/headers and apply 50_add_susfs_in_gki-android16-6.12.patch with --fuzz=0
+          cp -a "${EXT_DIR}/susfs4ksu/kernel_patches/fs/." "${SRC_DIR}/common/fs/"
+          cp -a "${EXT_DIR}/susfs4ksu/kernel_patches/include/linux/." "${SRC_DIR}/common/include/linux/"
+
+          SUSFS_VERSION=$(grep -E '^#define SUSFS_VERSION' "${SRC_DIR}/common/include/linux/susfs.h" | awk '{print $3}' | tr -d '"')
+          echo "Detected SUSFS_VERSION: ${SUSFS_VERSION}"
+          echo "SUSFS_VERSION=${SUSFS_VERSION}" >> "${GITHUB_ENV}"
+
+          PATCH_FILE="${EXT_DIR}/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android16-6.12.patch"
+          cd "${SRC_DIR}/common"
+
+          echo "=== Running patch --dry-run -p1 --fuzz=0 ===" | tee "${DIAG_DIR}/patch_apply.log"
+          patch --dry-run -p1 --fuzz=0 < "${PATCH_FILE}" 2>&1 | tee -a "${DIAG_DIR}/patch_apply.log"
+
+          echo "=== Applying SUSFS patch (-p1 --fuzz=0) ===" | tee -a "${DIAG_DIR}/patch_apply.log"
+          patch -p1 --fuzz=0 < "${PATCH_FILE}" 2>&1 | tee -a "${DIAG_DIR}/patch_apply.log"
+
+          # Ensure fs/exec.c matches drivers/kernelsu's KSU_NO_PREINIT definition
+          printf '\nCFLAGS_exec.o += -DKSU_NO_PREINIT\n' >> "${SRC_DIR}/common/fs/Makefile"
+          git -C "${SRC_DIR}/common" diff fs/Makefile >> "${DIAG_DIR}/sukisu_compat.diff"
+
+          echo "=== git -C common diff --stat ==="
+          git -C "${SRC_DIR}/common" diff --stat | tee "${DIAG_DIR}/common_patch.stat"
+
+      - name: Build Stage 2a GKI (Kleaf --lto=none + ABI verification)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${SRC_DIR}"
+
+          echo "Running Kleaf build with:"
+          echo "  --output_user_root=${BAZEL_OUTPUT_USER_ROOT}"
+          echo "  --lto=none"
+          echo "  --jobs=${BAZEL_JOBS}"
+          echo "  --local_resources=memory=${LOCAL_RAM_MB}"
+          echo "  --destdir=${DIST_DIR}"
+
+          tools/bazel --output_user_root="${BAZEL_OUTPUT_USER_ROOT}" run \
+            --lto=none \
+            --jobs="${BAZEL_JOBS}" \
+            --local_resources=memory="${LOCAL_RAM_MB}" \
+            --verbose_failures \
+            //common:kernel_aarch64_abi_dist -- --destdir="${DIST_DIR}" \
+            2>&1 | tee "${DIAG_DIR}/build.log"
+
+      - name: Inspect outputs, extract .config, and generate diagnostics
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          {
+            echo "=== Disk Status ==="
+            df -h
+            echo ""
+            echo "=== Memory Status ==="
+            free -h
+            echo ""
+            echo "=== DIST_DIR contents ==="
+            ls -la "${DIST_DIR}" 2>&1 || true
+          } | tee "${DIAG_DIR}/disk_mem_status.txt"
+
+          # Collect any .rej files if patch failed
+          REJ_FILES=$(find "${SRC_DIR}/common" -name "*.rej" -type f 2>/dev/null || true)
+          if [ -n "${REJ_FILES}" ]; then
+            mkdir -p "${ARTIFACT_DIR}/rej"
+            while IFS= read -r rf; do
+              [ -f "${rf}" ] && cp -f "${rf}" "${ARTIFACT_DIR}/rej/$(basename "${rf}")"
+            done <<< "${REJ_FILES}"
+          fi
+
+          IMAGE_PATH="${DIST_DIR}/Image"
+          if [ ! -f "${IMAGE_PATH}" ]; then
+            IMAGE_PATH=$(find "${DIST_DIR}" "${SRC_DIR}/out_abi" "${SRC_DIR}/bazel-bin" -name "Image" -type f 2>/dev/null | head -n 1 || true)
+          fi
+
+          STOCK_CFG="${GITHUB_WORKSPACE}/configs/stock_config.txt"
+
+          if [ -n "${IMAGE_PATH}" ] && [ -f "${IMAGE_PATH}" ]; then
+            echo "Found Image at: ${IMAGE_PATH}"
+            cp -f "${IMAGE_PATH}" "${ARTIFACT_DIR}/Image"
+
+            python3 - "${IMAGE_PATH}" "${DIAG_DIR}/extracted_config.txt" "${DIAG_DIR}/build_info.txt" "${STOCK_CFG}" "${DIAG_DIR}/key_flags.txt" <<'PYEOF'
+          import gzip
+          import hashlib
+          import io
+          import os
+          import re
+          import sys
+
+          image_path, cfg_out, info_out, stock_cfg_path, key_flags_out = sys.argv[1:6]
+          data = open(image_path, "rb").read()
+          size = len(data)
+          sha256 = hashlib.sha256(data).hexdigest().upper()
+          head4 = data[:4].hex().upper()
+          arm64_magic = data[0x38:0x3C].hex().lower() if size >= 0x3C else "N/A"
+
+          linux_ver_match = re.search(rb"Linux version [^\x00\r\n]+", data)
+          linux_ver = linux_ver_match.group(0).decode("utf-8", errors="replace") if linux_ver_match else "NOT_FOUND"
+
+          cfg_text = ""
+          start = data.find(b"IKCFG_ST")
+          end = data.find(b"IKCFG_ED", start + 8) if start != -1 else -1
+          if start != -1 and end != -1:
+              gz_blob = data[start + 8:end]
+              try:
+                  cfg_text = gzip.GzipFile(fileobj=io.BytesIO(gz_blob)).read().decode("utf-8", errors="replace")
+              except Exception as e:
+                  cfg_text = f"# ERROR decompressing IKCFG_ST: {e}\n"
+          else:
+              cfg_text = "# ERROR: IKCFG_ST / IKCFG_ED not found in Image\n"
+
+          with open(cfg_out, "w", encoding="utf-8") as f:
+              f.write(cfg_text)
+
+          def find_line(text, key):
+              for line in text.splitlines():
+                  if line.startswith(f"{key}=") or line == f"# {key} is not set":
+                      return line
+              return "<MISSING>"
+
+          cc_ver = find_line(cfg_text, "CONFIG_CC_VERSION_TEXT")
+          rustc_ver = find_line(cfg_text, "CONFIG_RUSTC_VERSION_TEXT")
+
+          with open(info_out, "w", encoding="utf-8") as f:
+              f.write(f"image_path={image_path}\n")
+              f.write(f"image_size={size}\n")
+              f.write(f"image_sha256={sha256}\n")
+              f.write(f"head_4bytes={head4}\n")
+              f.write(f"arm64_magic_0x38={arm64_magic} (expected: 41524d64)\n")
+              f.write(f"linux_version={linux_ver}\n")
+              f.write(f"{cc_ver}\n")
+              f.write(f"{rustc_ver}\n")
+              f.write(f"sukisu_branch={os.environ.get('SUKISU_BRANCH', '')}\n")
+              f.write(f"sukisu_commit={os.environ.get('SUKISU_COMMIT', '')}\n")
+              f.write(f"ksu_version={os.environ.get('SUKISU_VERSION', '')}\n")
+              f.write(f"ksu_version_full={os.environ.get('SUKISU_VERSION_FULL', '')}\n")
+              f.write(f"susfs_branch={os.environ.get('SUSFS_BRANCH', '')}\n")
+              f.write(f"susfs_commit={os.environ.get('SUSFS_COMMIT', '')}\n")
+              f.write(f"susfs_version={os.environ.get('SUSFS_VERSION', '')}\n")
+
+          stock_text = open(stock_cfg_path, "r", encoding="utf-8").read() if os.path.exists(stock_cfg_path) else ""
+
+          baseline_keys = [
+              "CONFIG_ARM64_4K_PAGES",
+              "CONFIG_KASAN",
+              "CONFIG_KASAN_HW_TAGS",
+              "CONFIG_LTO_NONE",
+              "CONFIG_CFI_CLANG",
+              "CONFIG_CFI_ICALL_NORMALIZE_INTEGERS",
+              "CONFIG_MODVERSIONS",
+              "CONFIG_ASM_MODVERSIONS",
+              "CONFIG_TRIM_UNUSED_KSYMS",
+              "CONFIG_UNUSED_KSYMS_WHITELIST",
+              "CONFIG_MODULE_SIG_PROTECT",
+              "CONFIG_MODULE_SIG_PROTECT_LIST",
+              "CONFIG_MODULE_SIG_FORCE",
+              "CONFIG_SHADOW_CALL_STACK",
+              "CONFIG_ANDROID_KABI_RESERVE",
+              "CONFIG_RANDSTRUCT_NONE",
+              "CONFIG_RUST",
+              "CONFIG_SYSVIPC",
+              "CONFIG_CFG80211",
+              "CONFIG_DEFAULT_TCP_CONG",
+              "CONFIG_RCU_TRACE",
+              "CONFIG_AUTOFDO_CLANG",
+          ]
+
+          stage2_expected = {
+              "CONFIG_KSU": "CONFIG_KSU=y",
+              "CONFIG_KPM": "# CONFIG_KPM is not set",
+              "CONFIG_KSU_SUSFS": "CONFIG_KSU_SUSFS=y",
+              "CONFIG_KSU_SUSFS_SUS_PATH": "CONFIG_KSU_SUSFS_SUS_PATH=y",
+              "CONFIG_KSU_SUSFS_SUS_MOUNT": "CONFIG_KSU_SUSFS_SUS_MOUNT=y",
+              "CONFIG_KSU_SUSFS_SUS_KSTAT": "CONFIG_KSU_SUSFS_SUS_KSTAT=y",
+              "CONFIG_KSU_SUSFS_SPOOF_UNAME": "CONFIG_KSU_SUSFS_SPOOF_UNAME=y",
+              "CONFIG_KSU_SUSFS_ENABLE_LOG": "CONFIG_KSU_SUSFS_ENABLE_LOG=y",
+              "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS": "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y",
+              "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG": "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y",
+              "CONFIG_KSU_SUSFS_OPEN_REDIRECT": "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y",
+              "CONFIG_KSU_SUSFS_SUS_MAP": "CONFIG_KSU_SUSFS_SUS_MAP=y",
+              "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER": "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y",
+          }
+
+          with open(key_flags_out, "w", encoding="utf-8") as f:
+              f.write("STATUS | KEY | BUILT | EXPECTED_OR_STOCK\n")
+              f.write("-------|-----|-------|------------------\n")
+              unexpected = []
+              for k in baseline_keys:
+                  built_val = find_line(cfg_text, k)
+                  stock_val = find_line(stock_text, k)
+                  if k == "CONFIG_MODULE_SIG_PROTECT":
+                      ok = built_val in ("<MISSING>", "# CONFIG_MODULE_SIG_PROTECT is not set")
+                      status = "EXPECTED_STAGE2A" if ok else "UNEXPECTED"
+                  elif k == "CONFIG_MODULE_SIG_PROTECT_LIST":
+                      ok = built_val == 'CONFIG_MODULE_SIG_PROTECT_LIST=""'
+                      status = "EXPECTED_STAGE2A" if ok else "UNEXPECTED"
+                  else:
+                      ok = built_val == stock_val
+                      status = "MATCH" if ok else "DIFF"
+                  if not ok:
+                      unexpected.append(k)
+                  f.write(f"{status} | {k} | {built_val} | {stock_val}\n")
+
+              for k, exp in stage2_expected.items():
+                  built_val = find_line(cfg_text, k)
+                  ok = built_val == exp
+                  status = "EXPECTED_STAGE2A" if ok else "UNEXPECTED"
+                  if not ok:
+                      unexpected.append(k)
+                  f.write(f"{status} | {k} | {built_val} | {exp}\n")
+
+              f.write("\n--- Stage 2a Key Flag Check ---\n")
+              if unexpected:
+                  f.write("UNEXPECTED_KEY_FLAGS=" + ",".join(unexpected) + "\n")
+              else:
+                  f.write("ALL_KEY_FLAGS_OK=true\n")
+          PYEOF
+
+            if [ -f "${STOCK_CFG}" ] && [ -f "${DIAG_DIR}/extracted_config.txt" ]; then
+              diff -u \
+                <(grep -E '^(CONFIG_|# CONFIG_)' "${STOCK_CFG}" || true) \
+                <(grep -E '^(CONFIG_|# CONFIG_)' "${DIAG_DIR}/extracted_config.txt" || true) \
+                > "${DIAG_DIR}/config_diff.txt" || true
+
+              {
+                echo ""
+                echo "--- Stage 2a Config Diff Scope Check ---"
+                UNEXPECTED_DIFF=$(grep -E '^[+-](CONFIG_|# CONFIG_)' "${DIAG_DIR}/config_diff.txt" \
+                  | grep -Ev '^[+-](# )?(CONFIG_FRAME_WARN|CONFIG_MODULE_SIG_PROTECT|CONFIG_MODULE_SIG_PROTECT_LIST|CONFIG_KSU|CONFIG_KSU_[A-Z0-9_]+|CONFIG_KPM)(=| is not set)' || true)
+                if [ -n "${UNEXPECTED_DIFF}" ]; then
+                  echo "UNEXPECTED_CONFIG_DIFF_FOUND=true"
+                  echo "${UNEXPECTED_DIFF}"
+                else
+                  echo "UNEXPECTED_CONFIG_DIFF_FOUND=false (diff limited to CONFIG_FRAME_WARN / CONFIG_MODULE_SIG_PROTECT* / CONFIG_KSU* / CONFIG_KPM)"
+                fi
+              } >> "${DIAG_DIR}/key_flags.txt"
+            fi
+
+            echo "=== build_info.txt ==="
+            cat "${DIAG_DIR}/build_info.txt"
+            echo "=== key_flags.txt ==="
+            cat "${DIAG_DIR}/key_flags.txt"
+          else
+            {
+              echo "Image was not produced; recording diagnostic summary only."
+              echo "sukisu_branch=${SUKISU_BRANCH}"
+              echo "sukisu_commit=${SUKISU_COMMIT}"
+              echo "ksu_version=${SUKISU_VERSION}"
+              echo "ksu_version_full=${SUKISU_VERSION_FULL}"
+              echo "susfs_branch=${SUSFS_BRANCH}"
+              echo "susfs_commit=${SUSFS_COMMIT}"
+              echo "susfs_version=${SUSFS_VERSION:-UNKNOWN}"
+            } | tee "${DIAG_DIR}/build_info.txt"
+          fi
+
+          for f in \
+            "${DIAG_DIR}/build_info.txt" \
+            "${DIAG_DIR}/key_flags.txt" \
+            "${DIAG_DIR}/config_diff.txt" \
+            "${DIAG_DIR}/extracted_config.txt" \
+            "${DIAG_DIR}/disk_mem_status.txt" \
+            "${DIAG_DIR}/common_build_bazel.diff" \
+            "${DIAG_DIR}/sukisu_compat.diff" \
+            "${DIAG_DIR}/patch_apply.log" \
+            "${DIAG_DIR}/common_patch.stat" \
+            "${DIAG_DIR}/build.log"; do
+            [ -f "${f}" ] && cp -f "${f}" "${ARTIFACT_DIR}/"
+          done
+
+          for name in \
+            Module.symvers \
+            abi.stg \
+            abi_symbollist \
+            abi_symbollist.raw \
+            abi.diff \
+            abi.report.short \
+            abi.prop; do
+            FOUND=$(find "${DIST_DIR}" "${SRC_DIR}/out_abi" "${SRC_DIR}/bazel-bin/common" -maxdepth 4 -name "${name}" -type f 2>/dev/null | head -n 1 || true)
+            if [ -n "${FOUND}" ] && [ -f "${FOUND}" ]; then
+              cp -f "${FOUND}" "${ARTIFACT_DIR}/${name}"
+            fi
+          done
+
+          echo "=== Final ARTIFACT_DIR contents ==="
+          ls -lh "${ARTIFACT_DIR}"
+
+      - name: Upload Stage 2a artifacts and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: stage2a-gki-6.12.69-artifacts
+          path: ${{ env.ARTIFACT_DIR }}
+          if-no-files-found: warn
+          retention-days: 14
